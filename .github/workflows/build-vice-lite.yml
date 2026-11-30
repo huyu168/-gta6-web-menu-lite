@@ -1,0 +1,140 @@
+name: Build Vice Mod Menu Lite
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-vice-lite.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      UPSTREAM_SHA: ae6d9e137706d5aa7bd7c3c4d93fca7df317d08d
+      SDK_URL: https://github.com/ps5-payload-dev/sdk/releases/download/v0.50/ps5-payload-sdk.zip
+    steps:
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git make clang-18 lld-18 llvm-18 python3 curl unzip
+          echo "LLVM_CONFIG=/usr/bin/llvm-config-18" >> "$GITHUB_ENV"
+          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
+      - name: Fetch pinned upstream and SDK
+        run: |
+          git clone --no-checkout https://github.com/Kuroosh/vice-mod-menu-ps5.git vice
+          git -C vice checkout --detach "$UPSTREAM_SHA"
+          curl --fail --location --retry 3 "$SDK_URL" -o sdk.zip
+          mkdir -p sdk
+          unzip -q sdk.zip -d sdk
+          SDK_MK=$(find "$PWD/sdk" -path '*/toolchain/prospero.mk' -print -quit)
+          test -n "$SDK_MK"
+          SDK_ROOT=$(dirname "$(dirname "$SDK_MK")")
+          test -f "$SDK_ROOT/toolchain/prospero.mk"
+          echo "PS5_PAYLOAD_SDK=$SDK_ROOT" >> "$GITHUB_ENV"
+      - name: Remove integrated patches and conflicting process cleanup
+        run: |
+          cat > "$RUNNER_TEMP/modify_vice.py" <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          root = Path(sys.argv[1])
+
+          def edit(path, fn):
+              p = root / path
+              old = p.read_text(encoding='utf-8')
+              new = fn(old)
+              if new == old:
+                  raise RuntimeError(f'No change: {path}')
+              p.write_text(new, encoding='utf-8')
+              print(f'Modified {path}')
+
+          def sub(s, pattern, replacement='', expected=1):
+              s, n = re.subn(pattern, replacement, s, flags=re.M)
+              if n != expected:
+                  raise RuntimeError(f'Expected {expected} matches, got {n}: {pattern}')
+              return s
+
+          def cut(s, start, end):
+              if s.count(start) != 1 or s.count(end) != 1:
+                  raise RuntimeError(f'Unexpected block anchors: {start!r}, {end!r}')
+              a = s.index(start)
+              b = s.index(end, a + len(start))
+              return s[:a] + s[b:]
+
+          def cheats(s):
+              s = sub(s, r'^#include "vi_patches\.hpp"\n')
+              s = sub(s, r'^(?:uint32_t|uint8_t|bool)\s+g_orig(?:FrameTimeUs|VblankLock|TimingSaved)\s*=.*\n', expected=3)
+              s = sub(s, r'^\s*cfg\.patch\w+\s*=\s*g_status\.patch\w+;\n', expected=12)
+              s = cut(s, 'void CleanupLegacyHooks() {', '} // namespace\n\nvoid Init() {')
+              s = cut(s, '    // Unhook any pre-relocation cheat jumps', '    g_status.godmode          = Injector::IsPatchApplied')
+              s = cut(s, '    g_status.patchFps40       = Injector::IsPatchApplied', '    Config::Data cfg{};\n    const bool loadedFromFile')
+              s = cut(s, '    if (cfg.patchFps40) {', '        if (cfg.godmode)')
+              s = s.replace('        if (cfg.godmode)', '    if (loadedFromFile) {\n        if (cfg.godmode)', 1)
+              s = sub(s, r'^    Injector::LogMsg\("VI-Patch .*\n')
+              s = cut(s, 'void SetPatchFps60(bool on) {', 'void SetDisplayMode(int mode) {')
+              return s
+
+          def menu(s):
+              s = sub(s, r'^  bool weatherFix = st\.patchWeatherFix;\n', expected=2)
+              s = sub(s, r'^  if \(Toggle\("Weather Fix \(Seasons/Rain\)", &weatherFix\)\) \{\n    Cheats::SetPatchWeatherFix\(weatherFix\);\n  \}\n')
+              s = cut(s, 'void ViPatchPage() {', 'void InfoPage() {')
+              return sub(s, r'^  Submenu\("VI-Patch Mods", ViPatchPage\);\n')
+
+          def config(s):
+              s = sub(s, r'^\s*\{ "patch\w+",.*\n', expected=12)
+              s = sub(s, r'^    out\.patch\w+\s*= true;\n', expected=3)
+              return s.replace('ViceModMenu', 'ViceModMenuLite')
+
+          def header(s):
+              s = sub(s, r'^\s*// VI-Patch (?:persistent toggles|toggles \(PPSA38500 01\.002\.001\))\n')
+              return sub(s, r'^    bool\s+patch\w+;\n', expected=12)
+
+          def cheat_header(s):
+              s = header(s)
+              s = sub(s, r'^// VI-Patch controls\n')
+              return sub(s, r'^void SetPatch\w+\(bool on\);\n', expected=12)
+
+          def main(s):
+              s = sub(s, r'^    Injector::TerminatePreviousInstances\(\);\n')
+              return s.replace('Vice Mod Menu Free active!', 'Vice Mod Menu Lite active!')
+
+          def makefile(s):
+              s = sub(s, r'^TARGET\s*:= Vice_Mod_Menu\.elf$', 'TARGET     := Vice_Mod_Menu_Lite.elf')
+              s = sub(s, r'^\$\(GEN_HDR\): \$\(NATIVES\) \$\(GEN_PY\)\n\t@mkdir -p \$\(dir \$@\)\n\t\$\(PYTHON\) \$\(GEN_PY\) --input \$\(NATIVES\) --output \$@\n', '$(GEN_HDR):\n\t@test -s $@ || (echo "Missing checked-in natives header"; exit 1)\n')
+              s = sub(s, r'^\trm -rf build \$\(TARGET\) \$\(GEN_HDR\)$', '\trm -rf build $(TARGET)')
+              return s
+
+          for p, f in [('src/cheats.cpp', cheats), ('src/menu_ui.cpp', menu), ('src/config.cpp', config), ('include/config.hpp', header), ('include/cheats.hpp', cheat_header), ('src/main.cpp', main), ('Makefile', makefile)]:
+              edit(p, f)
+          (root / 'include/vi_patches.hpp').unlink()
+          for p in (root / 'src').glob('*.cpp'):
+              data = p.read_text(encoding='utf-8')
+              if re.search(r'\b(?:ViPatches|ToggleViPatch|CaptureOriginalTimingGlobals|SetPatch\w+|FrameTimeUsGlobal|VblankLockGlobal|patchFps\w*|patchRes1080p|ViPatchPage)\b|vi_patches\.hpp|Injector::TerminatePreviousInstances\s*\(', data):
+                  raise RuntimeError(f'Unexpected remaining patch/termination reference: {p}')
+          assert (root / 'include/natives.hpp').stat().st_size > 10000
+          print('Static source checks passed (not an on-console compatibility test).')
+          PY
+          python3 "$RUNNER_TEMP/modify_vice.py" vice
+          git -C vice diff --check
+          git -C vice diff > vice-lite.patch
+      - name: Compile and verify ELF
+        run: |
+          make -C vice -j2
+          test -s vice/Vice_Mod_Menu_Lite.elf
+          file vice/Vice_Mod_Menu_Lite.elf
+          readelf -h vice/Vice_Mod_Menu_Lite.elf
+          readelf -h vice/Vice_Mod_Menu_Lite.elf | grep -q 'Advanced Micro Devices X86-64'
+          mkdir -p out
+          cp vice/Vice_Mod_Menu_Lite.elf vice-lite.patch out/
+          (cd out && sha256sum Vice_Mod_Menu_Lite.elf > SHA256SUMS.txt)
+      - name: Upload build output
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vice_Mod_Menu_Lite
+          path: out/
+          if-no-files-found: error
